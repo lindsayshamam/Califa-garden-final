@@ -1,0 +1,193 @@
+
+<!DOCTYPE html>
+<html>
+<head>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Garden Pro: Find & Save</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://unpkg.com/suncalc@1.9.0/suncalc.js"></script>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: -apple-system, sans-serif; background: #050505; color: white; }
+        #ui { position: absolute; bottom: 10px; left: 2%; width: 96%; background: rgba(255,255,255,0.92); padding: 8px; border-radius: 15px; box-shadow: 0 5px 15px rgba(0,0,0,0.5); z-index: 100; color: #333; display: flex; flex-direction: column; gap: 4px; }
+        #inspector { position: absolute; top: 10px; left: 2%; width: 96%; background: rgba(0,0,0,0.85); padding: 10px; border-radius: 12px; font-size: 12px; display: none; border: 1px solid #2e7d32; }
+        select { width: 100%; padding: 6px; border-radius: 5px; border: 1px solid #ccc; font-size: 12px; background: white; }
+        input[type=range] { width: 100%; height: 14px; accent-color: #d32f2f; margin: 0; }
+        label { font-size: 9px; font-weight: bold; text-transform: uppercase; color: #555; }
+        .btn-row { display: flex; gap: 5px; margin-top: 4px; }
+        button { flex: 1; padding: 8px; border: none; border-radius: 8px; background: #2e7d32; color: white; font-weight: bold; font-size: 11px; cursor: pointer; }
+        .rec-box { margin-top: 5px; border-top: 1px solid #444; padding-top: 5px; font-size: 11px; color: #4caf50; }
+    </style>
+</head>
+<body>
+    <div id="inspector">
+        <b id="spot-coords">Coordinate Inspector</b>
+        <select id="plantSelect" onchange="updateAnalysis()">
+            <optgroup label="Veg/Fruit (Sun 8+)">
+                <option value="8">Tomatoes/Peppers/Eggplant</option>
+                <option value="8">Zucchini/Melons/Cucumber</option>
+                <option value="8">Fruit Trees (Citrus, Stone Fruit, Avocado)</option>
+                <option value="8">Reliance Grape/Bougainvillea</option>
+            </optgroup>
+            <optgroup label="Partial (Sun 4-6)">
+                <option value="5">Root Veg/Beets/Carrots</option>
+                <option value="5">Jasmine (Star & Pink)/Yarrow</option>
+                <option value="4">Leafy Greens/Kale/Broccoli</option>
+            </optgroup>
+        </select>
+        <div id="result">Tap a square to analyze...</div>
+        <div class="btn-row">
+            <button onclick="savePlant()">📍 Place Plant</button>
+            <button onclick="findBestSpots()" style="background:#1976d2;">🔍 Find Top 3 Spots</button>
+        </div>
+        <div id="recommendations" class="rec-box"></div>
+    </div>
+
+    <div id="ui">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span id="sun-info" style="font-size:10px; font-weight:bold;">Awaiting GPS...</span>
+            <button onclick="toggleView()" style="width:auto; padding:4px 10px;">🔄 View</button>
+        </div>
+        <input type="range" id="timeSlider" min="0" max="1439" value="720">
+        <input type="range" id="daySlider" min="0" max="364" value="172">
+        <div style="display:flex; justify-content:space-between; font-size:8px; color: #777;">
+            <span>TIME OF DAY</span><span>SEASON (JAN-DEC)</span>
+        </div>
+    </div>
+
+    <script>
+        let isBirdsEye = false;
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        document.body.appendChild(renderer.domElement);
+
+        const groundMat = new THREE.MeshStandardMaterial({ color: 0x112211 });
+        const ground = new THREE.Mesh(new THREE.PlaneGeometry(52, 36), groundMat);
+        ground.rotation.x = -Math.PI / 2; ground.receiveShadow = true;
+        scene.add(ground);
+
+        scene.add(new THREE.GridHelper(52, 26, 0x444444, 0x222222));
+        const selector = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial({color: 0xff0000, transparent: true, opacity: 0.5}));
+        selector.rotation.x = -Math.PI / 2; selector.position.y = 0.1; scene.add(selector);
+
+        function addObj(w,h,d,x,y,z,c=0xeeeeee) {
+            const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), new THREE.MeshStandardMaterial({color:c}));
+            m.position.set(x,y,z); m.castShadow = true; m.receiveShadow = true; scene.add(m);
+            return m;
+        }
+        addObj(52, 12, 10, 0, 6, -23, 0x4a90e2); // House
+        addObj(52, 8, 0.5, 0, 4, 18, 0xffffff);  // South Wall
+        addObj(0.5, 6, 36, 26, 3, 0); // East
+        addObj(0.5, 6, 36, -26, 3, 0); // West
+
+        function addTree(h,r,x,z,name="Tree") {
+            const group = new THREE.Group();
+            const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, h/2), new THREE.MeshStandardMaterial({color:0x3e2723}));
+            trunk.position.y = h/4; trunk.castShadow = true; group.add(trunk);
+            const foliage = new THREE.Mesh(new THREE.SphereGeometry(r), new THREE.MeshStandardMaterial({color:0x1b5e20, transparent:true, opacity:0.8}));
+            foliage.position.y = h*0.8; foliage.castShadow = true; group.add(foliage);
+            group.position.set(x,0,z); scene.add(group);
+        }
+        addTree(26, 9, -28, 18); // Neighbor SW
+        addTree(12, 4, 21, 13);  // Corner SE
+        addTree(6, 3, -4, 6);   // Engelmann Oak at 4'W, 6'S
+
+        const sunLight = new THREE.DirectionalLight(0xffffff, 1.2);
+        sunLight.castShadow = true;
+        sunLight.shadow.camera.left = -40; sunLight.shadow.camera.right = 40;
+        sunLight.shadow.camera.top = 40; sunLight.shadow.camera.bottom = -40;
+        sunLight.shadow.mapSize.set(2048, 2048);
+        scene.add(sunLight);
+        scene.add(new THREE.AmbientLight(0xffffff, 0.4));
+
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+
+        window.addEventListener('pointerdown', (e) => {
+            if (e.target.tagName === 'BUTTON' || e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
+            mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+            raycaster.setFromCamera(mouse, camera);
+            const intersects = raycaster.intersectObject(ground);
+            if (intersects.length > 0) {
+                selector.position.x = Math.round(intersects[0].point.x / 2) * 2;
+                selector.position.z = Math.round(intersects[0].point.z / 2) * 2;
+                updateAnalysis();
+            }
+        });
+
+        let lat = 34.05, lng = -118.24;
+        navigator.geolocation.getCurrentPosition(p => { lat = p.coords.latitude; lng = p.coords.longitude; updateSun(); });
+
+        function getSunHours(x, z) {
+            let mins = 0;
+            const day = parseInt(document.getElementById('daySlider').value);
+            const d = new Date(new Date().getFullYear(), 0, 1);
+            d.setDate(d.getDate() + day);
+            for(let i=0; i<1440; i+=60) {
+                d.setHours(Math.floor(i/60), 0);
+                if(SunCalc.getPosition(d, lat, lng).altitude > 0.1) mins += 60;
+            }
+            // Penalty for South Wall proximity (simplified shadow model)
+            let hours = mins/60;
+            if (z > 14) hours *= 0.6; // Shadow from 8ft wall
+            if (x < -20 && z > 10) hours *= 0.5; // Shadow from big tree
+            return Math.max(0, hours.toFixed(1));
+        }
+
+        function updateAnalysis() {
+            document.getElementById('inspector').style.display = 'block';
+            const h = getSunHours(selector.position.x, selector.position.z);
+            const req = parseInt(document.getElementById('plantSelect').value);
+            document.getElementById('spot-coords').innerText = `Spot: ${selector.position.x}W, ${selector.position.z}S`;
+            document.getElementById('result').innerHTML = `Exposure: ${h} hrs | Need: ${req} hrs. ` + (h >= req ? "✅ Good!" : "❌ Shady");
+        }
+
+        function findBestSpots() {
+            const req = parseInt(document.getElementById('plantSelect').value);
+            let results = [];
+            for(let x=-24; x<=24; x+=8) {
+                for(let z=-16; z<=16; z+=8) {
+                    let h = getSunHours(x, z);
+                    if(h >= req) results.push({x, z, h});
+                }
+            }
+            results.sort((a,b) => b.h - a.h);
+            const top3 = results.slice(0,3).map(r => `${r.x}W, ${r.z}S (${r.h}hr)`).join('<br>');
+            document.getElementById('recommendations').innerHTML = `<b>Top 3 Spots for Today:</b><br>${top3 || "No ideal spots found"}`;
+        }
+
+        function savePlant() {
+            const icon = new THREE.Mesh(new THREE.BoxGeometry(1, 2, 1), new THREE.MeshStandardMaterial({color: 0x4caf50}));
+            icon.position.set(selector.position.x, 1, selector.position.z);
+            scene.add(icon);
+        }
+
+        function toggleView() {
+            isBirdsEye = !isBirdsEye;
+            if(isBirdsEye) { camera.position.set(0, 55, 0); camera.lookAt(0,0,0); }
+            else { camera.position.set(0, 35, 35); camera.lookAt(0,0,0); }
+        }
+
+        function updateSun() {
+            const day = document.getElementById('daySlider').value;
+            const mins = document.getElementById('timeSlider').value;
+            const d = new Date(new Date().getFullYear(), 0, 1); d.setDate(d.getDate() + parseInt(day)); d.setHours(Math.floor(mins/60), mins%60);
+            const pos = SunCalc.getPosition(d, lat, lng);
+            const dist = 100;
+            sunLight.position.set(dist*Math.sin(pos.azimuth)*Math.cos(pos.altitude), dist*Math.sin(pos.altitude), dist*Math.cos(pos.azimuth)*Math.cos(pos.altitude));
+            let hue = 0.66; if (pos.altitude > 0) hue = 0.66 - (Math.sin(pos.altitude) * 0.66);
+            groundMat.color.setHSL(hue, 0.7, 0.2);
+            document.getElementById('sun-info').innerText = `${d.toLocaleDateString()} @ ${d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})}`;
+            scene.background.setHex(pos.altitude > 0 ? 0x87ceeb : 0x050510);
+            sunLight.intensity = pos.altitude > 0 ? 1.2 : 0;
+        }
+
+        document.querySelectorAll('input').forEach(i => i.addEventListener('input', updateSun));
+        function animate() { requestAnimationFrame(animate); renderer.render(scene, camera); }
+        animate(); toggleView(); toggleView();
+    </script>
+</body>
+</html>
